@@ -61,12 +61,17 @@ MIRROR_BASE = "https://mx.infastra.de5.net/prodm39"
 
 #: 客户端启动时按顺序要的文件，缺任何一个都会直接报「网络连接失败」
 #: 前五个是官方原样转存，bundleDownloadInfo.hash 由本脚本改写
+#: GitHub 单文件上限，超过的池文件只能靠对象存储
+MAX_SINGLE_FILE = 100 * 1024 * 1024
 OFFICIAL_MANIFEST_PATHS = (
     "Manifest/TableBundles/{tv}/TableManifestHash",
     "Manifest/TableBundles/{tv}/TableManifest",
     "Manifest/MediaResources/{mv}/MediaManifestHash",
     "Manifest/MediaResources/{mv}/MediaManifest",
     "AssetBundles/Catalog/{rv}/Android/catalog_Android.hash",
+    # 版本更新后客户端的 catalog 缓存会失效，会来要本体（11.7 MB）。
+    # 早期版本只要 .hash，漏掉这一项会导致「卡在 Initialize Catalog」。
+    "AssetBundles/Catalog/{rv}/Android/catalog_Android.zip",
 )
 
 STATE_API = "https://gs-api.bluearchive-cn.com/api/state"
@@ -145,7 +150,13 @@ def upstream_urls(rel_path: str) -> list[str]:
 
 
 def fetch_official_manifest(rel: str, dest: Path) -> bool:
-    """官方 CDN 优先，境外拿不到时回退第三方镜像。"""
+    """官方 CDN 优先，境外拿不到时回退第三方镜像。
+
+    路径里带版本号，所以同名文件不会跨版本变化 —— 已存在就复用，避免重复下 11 MB 的 catalog。
+    """
+    if dest.is_file() and dest.stat().st_size > 0:
+        log(f"  [缓存] {rel}  {human(dest.stat().st_size)}")
+        return True
     for base in (OFFICIAL_BASE, MIRROR_BASE):
         url = f"{base}/{rel}"
         try:
@@ -599,6 +610,38 @@ def main() -> int:
 
     if missing:
         log(f"  [警告] {len(missing)} 个 manifest 缺失，客户端启动会直接失败")
+
+    # ------------------------------------------------------------------ #
+    # 7b. 转存 TableManifest 引用的池文件
+    # ------------------------------------------------------------------ #
+    # 客户端遇到版本更新会按 TableManifest 的 Crc 去 /pool/TableBundles/<前2位>/<crc> 取文件。
+    # 站点没有这些文件时同样会卡在 Initialize Catalog。
+    # 超过 GitHub 单文件上限（100 MB）的（当前是 ExcelDB.db 约 153 MB）跳过，只能靠对象存储。
+    log("\n== 7b. 转存 Table 池文件 ==")
+    tm_path = out_root / CHANNEL / "Manifest" / "TableBundles" / table_version / "TableManifest"
+    if tm_path.is_file():
+        tm = json.loads(tm_path.read_text(encoding="utf-8"))
+        pool_root = out_root / CHANNEL / "pool" / "TableBundles"
+        skipped_big: list[tuple[str, int]] = []
+        saved = cached = 0
+        for name, entry in tm.get("Table", {}).items():
+            crc = str(entry.get("Crc") or "")
+            size = int(entry.get("Size") or 0)
+            if not crc or not size:
+                continue
+            if size > MAX_SINGLE_FILE:
+                skipped_big.append((name, size))
+                continue
+            dest = pool_root / crc[:2] / crc
+            if dest.is_file() and dest.stat().st_size == size:
+                cached += 1
+                continue
+            rel = f"pool/TableBundles/{crc[:2]}/{crc}"
+            if fetch_official_manifest(rel, dest):
+                saved += 1
+        log(f"  新增 {saved} 个，缓存命中 {cached} 个")
+        for name, size in skipped_big:
+            log(f"  [跳过] {name}  {human(size)} 超过 GitHub 单文件上限 {human(MAX_SINGLE_FILE)}")
 
     # 一致性检查：凡是被改过 Crc 的条目，站点里必须有对应文件，否则客户端会拿到 404
     orphans = [
