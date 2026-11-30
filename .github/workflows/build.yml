@@ -142,19 +142,16 @@ jobs:
           sys.exit(1 if (bad or mism or not files) else 0)
           PY
 
-      - name: Publish assets branch
+      # 不再直接发布 assets 分支。
+      # 原因：CI 里跑 sync_mirror 不带 --font（SimHei 是 Windows 系统字体，不能入公开仓库），
+      # 而字体包不在补丁集里，Actions 重建会把它冲掉。改为上传 artifact，由本地发布带字体的完整版。
+      - name: Upload site artifact
         if: steps.decide.outputs.go == 'true'
-        run: |
-          set -euo pipefail
-          cd public
-          git init -q -b assets
-          git add -A
-          git -c user.name="github-actions[bot]" \
-              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-              commit -q -m "assets ${{ steps.ver.outputs.version }}"
-          git push --force \
-            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
-            assets:assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-${{ steps.ver.outputs.version }}
+          path: public
+          retention-days: 7
 
       - name: Commit version
         if: steps.decide.outputs.go == 'true'
